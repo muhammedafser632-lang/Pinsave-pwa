@@ -1,0 +1,27 @@
+<resources>
+    <string name="app_name">PinSave</string>
+    <string name="app_tagline">Media Downloader</string>
+    <string name="nav_home">Home</string>
+    <string name="nav_history">History</string>
+    <string name="nav_settings">Settings</string>
+    <string name="hint_paste_url">https://pin.it/… or pinterest.com/pin/…</string>
+    <string name="action_paste">Paste</string>
+    <string name="action_clear">Clear</string>
+    <string name="action_download">Download</string>
+    <string name="action_preview">Fetch Preview</string>
+    <string name="action_open_pinterest">Open in Pinterest</string>
+    <string name="action_copy_link">Copy Link</string>
+    <string name="action_retry">Retry</string>
+    <string name="action_open">Open</string>
+    <string name="action_share">Share</string>
+    <string name="action_delete">Delete</string>
+    <string name="download_folder_path">Downloads/PinSave</string>
+    <string name="share_file_chooser">Share media via</string>
+    <string name="share_url_chooser">Share link via</string>
+    <string name="category_image">Image</string>
+    <string name="category_video">Video</string>
+    <string name="shared_link_detected">Shared link detected</string>
+    <string name="privacy_summary">PinSave stores downloads and history strictly on your device. No account registration, no password storage, no automatic uploads, and no analytics tracking.</string>
+    <string name="authorized_access_notice">PinSave only accesses publicly available media metadata (such as Pinterest oEmbed and Open Graph tags) and direct public media URLs. Private, login-protected, or DRM-restricted content cannot be accessed without an external authorized provider.</string>
+</resources>
+

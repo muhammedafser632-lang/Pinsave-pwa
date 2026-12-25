@@ -1,0 +1,6 @@
+{
+  "name": "PinSave",
+  "description": "Receive Pinterest links via the Android Share menu and save legally accessible images and videos locally.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
