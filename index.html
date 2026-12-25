@@ -236,10 +236,24 @@
 
         <div class="card">
           <div class="card-icon-title">
+            <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 2a10 10 0 1 0 10 10A10 10 0 0 0 12 2zm-1 17.93A8 8 0 0 1 4.07 13H7v-2H4.07A8 8 0 0 1 11 4.07V7h2V4.07A8 8 0 0 1 19.93 11H17v2h2.93A8 8 0 0 1 13 19.93V17h-2z"/></svg>
+            <h3 class="card-title">Video Resolver API (Optional)</h3>
+          </div>
+          <p class="body-small">To resolve <strong>pin.it</strong> short links and download public MP4 videos without browser CORS blocks, enter your own HTTPS resolver endpoint (see <code>backend/cloudflare-worker.js</code>). Stored locally only.</p>
+          <input id="resolver-api-input" class="resolver-input" type="url" inputmode="url" placeholder="https://your-worker.workers.dev" autocomplete="off" />
+          <div class="btn-row">
+            <button id="save-resolver-btn" type="button" class="btn btn-primary flex-1">Save Endpoint</button>
+            <button id="clear-resolver-btn" type="button" class="btn btn-outlined">Reset</button>
+          </div>
+          <p id="resolver-api-status" class="body-small hidden"></p>
+        </div>
+
+        <div class="card">
+          <div class="card-icon-title">
             <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm1 15h-2v-6h2v6zm0-8h-2V7h2v2z"/></svg>
             <h3 class="card-title">Authorized Media Access</h3>
           </div>
-          <p class="body-small">PinSave only accesses publicly available media metadata (such as Pinterest oEmbed) and direct public media URLs. Private, login-protected, CORS-restricted, or DRM content requires an external authorized provider.</p>
+          <p class="body-small">PinSave only accesses publicly available video metadata and direct public MP4 video URLs. Private, login-protected, CORS-restricted, or DRM content requires an external authorized provider.</p>
         </div>
 
         <div class="card">

@@ -5,12 +5,15 @@
   // Constants & Theme Storage
   // -----------------------------
   const THEME_KEY = "pinsave_theme_mode";
+  const RESOLVER_API_KEY = "pinsave_resolver_api_url";
   const DB_NAME = "pinsave_local_db";
   const DB_VERSION = 1;
   const STORE_NAME = "download_history";
 
   const DIRECT_IMAGE_EXT = new Set(["jpg", "jpeg", "png", "webp", "gif"]);
   const DIRECT_VIDEO_EXT = new Set(["mp4", "mov", "webm"]);
+  const ALLOWED_VIDEO_MIMES = new Set(["video/mp4", "video/webm", "video/quicktime"]);
+  const MAX_VIDEO_BYTES = 150 * 1024 * 1024;
   const PINTEREST_SHORT_HOSTS = new Set(["pin.it", "www.pin.it"]);
   const PINTEREST_HOST_RE =
     /^(?:[a-z0-9-]+\.)?pinterest\.(?:com|co\.uk|ca|de|fr|in|jp|es|it|nl|se|dk|no|fi|pl|pt|at|ch|be|ie|nz|ru|cl|ph|co\.kr|com\.au|com\.br|com\.mx|com\.ar|com\.co|com\.pe|com\.tw|com\.hk)$/i;
@@ -31,6 +34,9 @@
     history: [],
     filter: "ALL",
     themeMode: readThemePreference(),
+    resolverApiUrl: readResolverApiUrl(),
+    downloadState: { status: "idle" },
+    downloadAbortController: null,
     deferredInstallPrompt: null,
     waitingWorker: null,
   };
@@ -190,7 +196,7 @@
   }
 
   function sanitizeFileName(rawTitle, ext) {
-    const safeExt = (ext || "jpg").toLowerCase().replace(/[^a-z0-9]/g, "") || "jpg";
+    const safeExt = (ext || "mp4").toLowerCase().replace(/[^a-z0-9]/g, "") || "mp4";
     const cleaned = (rawTitle || "")
       .replace(/[\\/:*?"<>|\r\n\t]+/g, " ")
       .replace(/\.\./g, "")
@@ -199,7 +205,7 @@
       .replace(/[^A-Za-z0-9_-]/g, "")
       .replace(/^[_-]+|[_-]+$/g, "")
       .slice(0, 48);
-    const base = cleaned || `media_${Math.floor(Date.now() / 1000)}`;
+    const base = cleaned || `video_${Math.floor(Date.now() / 1000)}`;
     return /^pinsave/i.test(base) ? `${base}.${safeExt}` : `PinSave_${base}.${safeExt}`;
   }
 
@@ -336,7 +342,134 @@
   }
 
   // -----------------------------
-  // Media Resolution & Download (Honest Browser-Safe Implementation)
+  // Optional Authorized Video Resolver Endpoint Config
+  // -----------------------------
+  function validateResolverApiUrl(raw) {
+    const trimmed = (raw || "").trim();
+    if (!trimmed) return { ok: true, url: "" };
+    let u;
+    try {
+      u = new URL(trimmed);
+    } catch {
+      return { ok: false, error: "Enter a valid HTTPS URL (for example https://your-worker.workers.dev)." };
+    }
+    if (u.protocol !== "https:") {
+      return { ok: false, error: "Only HTTPS resolver endpoints are allowed." };
+    }
+    if (u.username || u.password) {
+      return { ok: false, error: "Resolver URL must not include embedded credentials." };
+    }
+    const host = u.hostname.toLowerCase().replace(/\.+$/, "");
+    if (!host || isUnsafeHost(host)) {
+      return { ok: false, error: "Local, private, and IP-literal resolver endpoints are blocked." };
+    }
+    if (u.port && u.port !== "443") {
+      return { ok: false, error: "Non-standard ports are not allowed for resolver endpoints." };
+    }
+    const normalizedPath = u.pathname.replace(/\/+$/, "");
+    return { ok: true, url: `${u.origin}${normalizedPath}` };
+  }
+
+  function readResolverApiUrl() {
+    try {
+      const saved = localStorage.getItem(RESOLVER_API_KEY) || "";
+      const check = validateResolverApiUrl(saved);
+      return check.ok ? check.url : "";
+    } catch {
+      return "";
+    }
+  }
+
+  function renderSettingsResolver(feedback = null) {
+    const input = $("resolver-api-input");
+    const status = $("resolver-api-status");
+    if (input && document.activeElement !== input) {
+      input.value = state.resolverApiUrl;
+    }
+    if (!status) return;
+    if (feedback) {
+      status.textContent = feedback.message;
+      status.style.color =
+        feedback.kind === "error"
+          ? "var(--error)"
+          : feedback.kind === "success"
+            ? "var(--success)"
+            : "var(--text-secondary)";
+      status.classList.remove("hidden");
+    } else if (state.resolverApiUrl) {
+      status.textContent = `Active resolver endpoint: ${state.resolverApiUrl}`;
+      status.style.color = "var(--success)";
+      status.classList.remove("hidden");
+    } else {
+      status.textContent = "No backend resolver configured. Direct public MP4 URLs still work.";
+      status.style.color = "var(--text-secondary)";
+      status.classList.remove("hidden");
+    }
+  }
+
+  function saveResolverApiUrl(raw) {
+    const check = validateResolverApiUrl(raw);
+    if (!check.ok) {
+      renderSettingsResolver({ kind: "error", message: check.error });
+      return;
+    }
+    state.resolverApiUrl = check.url;
+    try {
+      if (check.url) localStorage.setItem(RESOLVER_API_KEY, check.url);
+      else localStorage.removeItem(RESOLVER_API_KEY);
+    } catch {
+      // Ignore storage restriction
+    }
+    renderSettingsResolver(
+      check.url
+        ? { kind: "success", message: "Video Resolver endpoint saved locally." }
+        : { kind: "info", message: "Video Resolver endpoint cleared." }
+    );
+    showSnackbar(check.url ? "Resolver endpoint saved." : "Resolver endpoint reset.");
+  }
+
+  function isAllowedResolvedVideoUrl(raw) {
+    try {
+      const u = new URL(String(raw || "").trim());
+      if (u.protocol !== "https:") return false;
+      if (u.username || u.password) return false;
+      const host = u.hostname.toLowerCase().replace(/\.+$/, "");
+      if (!host || isUnsafeHost(host)) return false;
+      if (u.port && u.port !== "443") return false;
+      const ext = extractExtension(u.pathname);
+      if (u.pathname.toLowerCase().includes(".m3u8")) return false;
+      return PINIMG_HOST_RE.test(host) || DIRECT_VIDEO_EXT.has(ext);
+    } catch {
+      return false;
+    }
+  }
+
+  function isTrustedStreamUrl(raw, resolverBase) {
+    if (!raw || !resolverBase) return false;
+    try {
+      const stream = new URL(String(raw).trim());
+      const base = new URL(resolverBase);
+      return stream.protocol === "https:" && stream.origin === base.origin;
+    } catch {
+      return false;
+    }
+  }
+
+  function videoMimeForExt(ext) {
+    if (ext === "webm") return "video/webm";
+    if (ext === "mov") return "video/quicktime";
+    return "video/mp4";
+  }
+
+  function cancelActiveDownload() {
+    if (state.downloadAbortController) {
+      state.downloadAbortController.abort();
+      state.downloadAbortController = null;
+    }
+  }
+
+  // -----------------------------
+  // Media Resolution & Video-Only Download (Honest Browser-Safe Implementation)
   // -----------------------------
   async function resolveUrl(rawUrl) {
     const validation = validateUrl(rawUrl);
@@ -355,7 +488,7 @@
         type: "unavailable",
         title: "Internet Required",
         message:
-          "You are currently offline. Fetching previews and downloading media requires an active internet connection.",
+          "You are currently offline. Detecting public MP4 videos and downloading requires an active internet connection.",
         url: validation.normalizedUrl,
         canOpen: true,
         needsProvider: false,
@@ -363,72 +496,167 @@
     }
 
     if (validation.kind === "direct") {
+      if (validation.mediaType !== "VIDEO") {
+        return {
+          type: "unavailable",
+          title: "Video Only",
+          message:
+            "This link points to an image, not a video. PinSave PWA is configured to download public MP4 videos only.",
+          url: validation.normalizedUrl,
+          canOpen: true,
+          needsProvider: false,
+        };
+      }
+
       const u = new URL(validation.normalizedUrl);
-      const ext = extractExtension(u.pathname) || (validation.mediaType === "VIDEO" ? "mp4" : "jpg");
-      const rawName = (u.pathname.split("/").pop() || "media").replace(/\.[^.]+$/, "");
+      const ext = extractExtension(u.pathname) || "mp4";
+      const safeExt = DIRECT_VIDEO_EXT.has(ext) ? ext : "mp4";
+      const rawName = (u.pathname.split("/").pop() || "video").replace(/\.[^.]+$/, "");
       return {
         type: "success",
         media: {
           sourceUrl: rawUrl.trim(),
           canonicalUrl: validation.normalizedUrl,
           mediaUrl: validation.normalizedUrl,
-          previewUrl: validation.mediaType === "IMAGE" ? validation.normalizedUrl : null,
-          title: rawName || "Public Media",
-          fileName: sanitizeFileName(rawName, ext),
-          mediaType: validation.mediaType,
-          mimeType: validation.mediaType === "VIDEO" ? "video/mp4" : `image/${ext === "jpg" ? "jpeg" : ext}`,
-          qualityLabel: validation.normalizedUrl.includes("/originals/")
-            ? "Original"
-            : validation.normalizedUrl.includes("/736x/")
-              ? "HD (736px)"
-              : validation.mediaType === "VIDEO"
-                ? "Public Video"
-                : "Public Image",
-          note: "Direct public media URL detected.",
+          streamUrl: null,
+          previewUrl: null,
+          title: rawName || "Public Video",
+          fileName: sanitizeFileName(rawName, safeExt),
+          mediaType: "VIDEO",
+          mimeType: videoMimeForExt(safeExt),
+          fileSizeBytes: null,
+          qualityLabel: validation.normalizedUrl.includes("/1080p/")
+            ? "Full HD 1080p MP4"
+            : validation.normalizedUrl.includes("/720p/")
+              ? "HD 720p MP4"
+              : "Public Video",
+          note: "Direct public video URL detected. Ready to stream to your Downloads folder.",
         },
       };
     }
 
-    // Pinterest page or short link: try official public oEmbed endpoint
-    if (!validation.isShortLink) {
+    // Pinterest short link (pin.it) or Pin page: use optional authorized HTTPS resolver backend
+    if (state.resolverApiUrl) {
       try {
-        const endpoint = `https://www.pinterest.com/oembed.json?url=${encodeURIComponent(
+        const endpoint = `${state.resolverApiUrl}/api/resolve?url=${encodeURIComponent(
           validation.normalizedUrl
         )}`;
-        const resp = await fetch(endpoint, { headers: { Accept: "application/json" } });
-        if (resp.ok) {
-          const data = await resp.json();
-          if (data && data.thumbnail_url && isSafeRenderUrl(data.thumbnail_url)) {
-            const imgUrl = data.thumbnail_url;
-            const ext = extractExtension(new URL(imgUrl).pathname) || "jpg";
-            const title = (data.title || "").trim() || "Pinterest Media";
-            return {
-              type: "success",
-              media: {
-                sourceUrl: rawUrl.trim(),
-                canonicalUrl: validation.normalizedUrl,
-                mediaUrl: imgUrl,
-                previewUrl: imgUrl,
-                title,
-                fileName: sanitizeFileName(title, ext),
-                mediaType: "IMAGE",
-                mimeType: `image/${ext === "jpg" ? "jpeg" : ext}`,
-                qualityLabel: "Public Preview",
-                note: "Resolved via Pinterest's official public oEmbed endpoint.",
-              },
-            };
-          }
+        const resp = await fetch(endpoint, {
+          headers: { Accept: "application/json" },
+          mode: "cors",
+        });
+        const data = await resp.json().catch(() => null);
+
+        if (!resp.ok || !data || !data.ok) {
+          const code = data?.code || "";
+          const isAccessIssue =
+            resp.status === 403 ||
+            resp.status === 404 ||
+            code === "LOGIN_REQUIRED" ||
+            code === "ACCESS_DENIED" ||
+            code === "NO_PUBLIC_MP4";
+          return {
+            type: isAccessIssue ? "unavailable" : "error",
+            title:
+              code === "LOGIN_REQUIRED"
+                ? "Sign-In Required on Pinterest"
+                : code === "NO_PUBLIC_MP4"
+                  ? "No Public MP4 Found"
+                  : code === "ACCESS_DENIED"
+                    ? "Access Restricted"
+                    : "Video Resolution Failed",
+            message:
+              data?.message ||
+              `Resolver returned HTTP ${resp.status}. No downloadable public MP4 video could be verified.`,
+            url: data?.canonicalUrl || validation.normalizedUrl,
+            canOpen: true,
+            needsProvider: isAccessIssue,
+          };
         }
+
+        if (!isAllowedResolvedVideoUrl(data.videoUrl)) {
+          return {
+            type: "error",
+            title: "Unsafe or Unsupported Stream",
+            message:
+              "The resolver did not return a verified public MP4 video URL (HLS/m3u8 and unsafe hosts are blocked).",
+            url: data.canonicalUrl || validation.normalizedUrl,
+            canOpen: true,
+            needsProvider: false,
+          };
+        }
+
+        const rawMime = String(data.mimeType || "video/mp4")
+          .split(";")[0]
+          .trim()
+          .toLowerCase();
+        if (!ALLOWED_VIDEO_MIMES.has(rawMime)) {
+          return {
+            type: "unavailable",
+            title: "Unsupported Media Format",
+            message: `This Pin returned "${rawMime || "unknown"}" instead of a downloadable MP4/WebM/MOV video.`,
+            url: data.canonicalUrl || validation.normalizedUrl,
+            canOpen: true,
+            needsProvider: false,
+          };
+        }
+
+        const safeExt =
+          rawMime === "video/webm" ? "webm" : rawMime === "video/quicktime" ? "mov" : "mp4";
+        const title = String(data.title || "Pinterest Video").trim() || "Pinterest Video";
+        const fileName = sanitizeFileName(data.fileName || title, safeExt);
+        const safeStreamUrl = isTrustedStreamUrl(data.streamUrl, state.resolverApiUrl)
+          ? String(data.streamUrl)
+          : null;
+        const safeThumb =
+          data.thumbnailUrl &&
+          isSafeRenderUrl(data.thumbnailUrl) &&
+          String(data.thumbnailUrl).startsWith("https://")
+            ? String(data.thumbnailUrl)
+            : null;
+        const parsedSize = Number(data.fileSizeBytes || 0);
+
+        return {
+          type: "success",
+          media: {
+            sourceUrl: rawUrl.trim(),
+            canonicalUrl:
+              data.canonicalUrl && isSafeRenderUrl(data.canonicalUrl)
+                ? String(data.canonicalUrl)
+                : validation.normalizedUrl,
+            mediaUrl: String(data.videoUrl),
+            streamUrl: safeStreamUrl,
+            previewUrl: safeThumb,
+            title,
+            fileName,
+            mediaType: "VIDEO",
+            mimeType: rawMime,
+            fileSizeBytes: parsedSize > 0 ? parsedSize : null,
+            qualityLabel: String(data.qualityLabel || "Public MP4"),
+            note: "Verified public MP4 stream resolved via your configured Video Resolver API.",
+          },
+        };
       } catch {
-        // Browser CORS frequently blocks cross-origin Pinterest oEmbed reads
+        return {
+          type: "error",
+          title: "Resolver Endpoint Unreachable",
+          message:
+            "Could not reach your configured Video Resolver API endpoint. Verify the HTTPS URL, worker deployment, and CORS headers in Settings.",
+          url: validation.normalizedUrl,
+          canOpen: true,
+          needsProvider: true,
+        };
       }
     }
 
     return {
       type: "unavailable",
-      title: "Browser Access Restricted",
-      message:
-        "Pinterest restricts direct web browser access (CORS / sign-in). Use the native Android PinSave app for direct background link resolution, paste a direct public pinimg.com media URL, or open this Pin in Pinterest.",
+      title: validation.isShortLink
+        ? "Short Link Needs Video Resolver"
+        : "Browser Access Restricted (CORS)",
+      message: validation.isShortLink
+        ? "Browsers block expanding pin.it short links and reading Pinterest video HTML due to CORS, so the real MP4 URL cannot be extracted directly on GitHub Pages. Add your optional free Video Resolver API (backend/cloudflare-worker.js) in Settings, or paste a direct public v.pinimg.com .mp4 URL."
+        : "Pinterest blocks web browsers from reading Pin pages and MP4 streams directly (CORS / sign-in). Add your optional free Video Resolver API (backend/cloudflare-worker.js) in Settings, or paste a direct public v.pinimg.com .mp4 URL.",
       url: validation.normalizedUrl,
       canOpen: true,
       needsProvider: true,
@@ -436,57 +664,235 @@
   }
 
   async function downloadMedia(media) {
+    if (!media || media.mediaType !== "VIDEO") {
+      state.downloadState = {
+        status: "error",
+        message: "Video only: PinSave PWA does not download image files.",
+      };
+      renderHome();
+      return;
+    }
+
+    if (state.downloadState.status === "downloading") {
+      return;
+    }
+
     if (!navigator.onLine) {
-      showSnackbar("Connect to the internet to download new media.");
+      state.downloadState = {
+        status: "error",
+        message: "You are offline. Connect to the internet to download this video.",
+        openUrl: media.mediaUrl,
+      };
+      renderHome();
+      showSnackbar("Connect to the internet to download new videos.");
       return;
     }
 
     const dup = await dbFindDuplicate(media.mediaUrl, media.sourceUrl);
     if (dup) {
-      showSnackbar(`Duplicate prevented: ${dup.fileName} is already in History.`);
+      state.downloadState = {
+        status: "duplicate",
+        fileName: dup.fileName,
+        message: `Duplicate prevented: "${dup.fileName}" is already recorded in History.`,
+      };
+      renderHome();
+      showSnackbar(`Already in History: ${dup.fileName}`);
       return;
     }
 
+    const fetchUrl =
+      media.streamUrl && isTrustedStreamUrl(media.streamUrl, state.resolverApiUrl)
+        ? media.streamUrl
+        : media.mediaUrl;
+
+    if (!isSafeRenderUrl(fetchUrl) || !fetchUrl.startsWith("https://")) {
+      state.downloadState = {
+        status: "error",
+        message: "Blocked unsafe non-HTTPS video URL. No file was downloaded.",
+      };
+      renderHome();
+      return;
+    }
+
+    const controller = new AbortController();
+    state.downloadAbortController = controller;
+    state.downloadState = {
+      status: "downloading",
+      fileName: media.fileName,
+      progress: 0,
+      downloadedBytes: 0,
+      totalBytes: media.fileSizeBytes || 0,
+      message: "Connecting to video stream…",
+      openUrl: media.mediaUrl,
+    };
+    renderHome();
+
     try {
-      const resp = await fetch(media.mediaUrl, { mode: "cors" });
+      const resp = await fetch(fetchUrl, {
+        mode: "cors",
+        signal: controller.signal,
+      });
+
       if (!resp.ok) {
-        throw new Error(`HTTP ${resp.status}`);
+        let serverMessage = "";
+        const errCt = (resp.headers.get("Content-Type") || "").toLowerCase();
+        if (errCt.includes("application/json")) {
+          const errJson = await resp.json().catch(() => null);
+          serverMessage = errJson?.message || errJson?.error || "";
+        }
+        throw new Error(
+          serverMessage || `Video host returned HTTP ${resp.status}. No file was saved.`
+        );
       }
-      const blob = await resp.blob();
-      if (!blob || blob.size === 0) {
-        throw new Error("Empty file");
+
+      const rawHeaderMime = (resp.headers.get("Content-Type") || "")
+        .split(";")[0]
+        .trim()
+        .toLowerCase();
+      const mediaPathExt = (() => {
+        try {
+          return extractExtension(new URL(media.mediaUrl).pathname);
+        } catch {
+          return "";
+        }
+      })();
+      const isOctetVideo =
+        rawHeaderMime === "application/octet-stream" && DIRECT_VIDEO_EXT.has(mediaPathExt);
+      const resolvedMime = ALLOWED_VIDEO_MIMES.has(rawHeaderMime)
+        ? rawHeaderMime
+        : isOctetVideo
+          ? videoMimeForExt(mediaPathExt)
+          : "";
+
+      if (!resolvedMime) {
+        throw new Error(
+          `Expected a video file (MP4/WebM/MOV), but received "${rawHeaderMime || "unknown"}". No file was saved.`
+        );
       }
-      const mime = (blob.type || media.mimeType || "").toLowerCase();
-      if (!mime.startsWith("image/") && !mime.startsWith("video/")) {
-        throw new Error("Response was not an image or video file.");
+
+      const headerLength = Number(resp.headers.get("Content-Length") || 0);
+      const expectedTotal =
+        headerLength > 0 ? headerLength : Number(media.fileSizeBytes || 0) || 0;
+      if (expectedTotal > MAX_VIDEO_BYTES) {
+        throw new Error("Video exceeds the 150 MB browser safety limit. No file was saved.");
       }
+
+      let chunks = [];
+      let totalWritten = 0;
+
+      if (resp.body && typeof resp.body.getReader === "function") {
+        const reader = resp.body.getReader();
+        let lastPaint = 0;
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (!value || value.byteLength === 0) continue;
+          totalWritten += value.byteLength;
+          if (totalWritten > MAX_VIDEO_BYTES) {
+            await reader.cancel();
+            throw new Error("Video exceeded the 150 MB safety limit. Download aborted.");
+          }
+          chunks.push(value);
+
+          const now = Date.now();
+          if (now - lastPaint >= 100) {
+            lastPaint = now;
+            const pct =
+              expectedTotal > 0 ? Math.min(99, Math.round((totalWritten / expectedTotal) * 100)) : 0;
+            state.downloadState = {
+              status: "downloading",
+              fileName: media.fileName,
+              progress: pct,
+              downloadedBytes: totalWritten,
+              totalBytes: expectedTotal,
+              message:
+                expectedTotal > 0
+                  ? `Downloading… ${pct}% (${formatBytes(totalWritten)} / ${formatBytes(expectedTotal)})`
+                  : `Downloading… ${formatBytes(totalWritten)}`,
+              openUrl: media.mediaUrl,
+            };
+            renderResultCard();
+          }
+        }
+      } else {
+        const fallbackBlob = await resp.blob();
+        if (!fallbackBlob || fallbackBlob.size === 0) {
+          throw new Error("Received an empty video file. No file was saved.");
+        }
+        if (fallbackBlob.size > MAX_VIDEO_BYTES) {
+          throw new Error("Video exceeds the 150 MB browser safety limit. No file was saved.");
+        }
+        totalWritten = fallbackBlob.size;
+        chunks = [fallbackBlob];
+      }
+
+      if (totalWritten === 0) {
+        throw new Error("Received an empty video response (0 bytes). No file was saved.");
+      }
+
+      const blob = new Blob(chunks, { type: resolvedMime });
+      const finalExt =
+        resolvedMime === "video/webm" ? "webm" : resolvedMime === "video/quicktime" ? "mov" : "mp4";
+      const finalFileName = sanitizeFileName(media.fileName.replace(/\.[^.]+$/, ""), finalExt);
 
       const objectUrl = URL.createObjectURL(blob);
       const link = document.createElement("a");
       link.href = objectUrl;
-      link.download = media.fileName;
+      link.download = finalFileName;
       document.body.appendChild(link);
       link.click();
       link.remove();
-      setTimeout(() => URL.revokeObjectURL(objectUrl), 10000);
+      setTimeout(() => URL.revokeObjectURL(objectUrl), 15000);
 
       await dbInsert({
         sourceUrl: media.sourceUrl,
         mediaUrl: media.mediaUrl,
-        fileName: media.fileName,
+        fileName: finalFileName,
         title: media.title,
-        mediaType: media.mediaType,
-        mimeType: mime,
+        mediaType: "VIDEO",
+        mimeType: resolvedMime,
         qualityLabel: media.qualityLabel,
         fileSizeBytes: blob.size,
         downloadedAtMillis: Date.now(),
       });
       await refreshHistory();
-      showSnackbar(`Saved ${media.fileName}`);
-    } catch {
-      // Honest fallback: never pretend a download succeeded if CORS blocked Blob fetch
-      showSnackbar("Direct browser download blocked by host CORS. Opening source media safely.");
-      window.open(media.mediaUrl, "_blank", "noopener,noreferrer");
+
+      state.downloadState = {
+        status: "success",
+        fileName: finalFileName,
+        downloadedBytes: blob.size,
+        totalBytes: blob.size,
+        message: `Saved "${finalFileName}" (${formatBytes(blob.size)}) to your browser Downloads folder.`,
+      };
+      showSnackbar(`Saved ${finalFileName}`);
+    } catch (err) {
+      if (err && err.name === "AbortError") {
+        state.downloadState = {
+          status: "warning",
+          message: "Download cancelled before completion. No file was saved.",
+          openUrl: media.mediaUrl,
+        };
+        showSnackbar("Download cancelled.");
+      } else if (err instanceof TypeError) {
+        state.downloadState = {
+          status: "error",
+          message:
+            "Download blocked by host CORS or network restrictions. No file was saved. Configure your optional Video Resolver API in Settings or open the source video directly.",
+          openUrl: media.mediaUrl,
+        };
+        showSnackbar("Download blocked by CORS. No file saved.");
+      } else {
+        state.downloadState = {
+          status: "error",
+          message:
+            (err && err.message) || "Video download failed. No file was saved to Downloads.",
+          openUrl: media.mediaUrl,
+        };
+        showSnackbar("Video download failed.");
+      }
+    } finally {
+      state.downloadAbortController = null;
+      renderHome();
     }
   }
 
@@ -562,13 +968,18 @@
       queueWrap.classList.add("hidden");
     }
 
+    const isDownloading = state.downloadState.status === "downloading";
     const actionBtn = $("primary-action-btn");
-    actionBtn.disabled = state.isResolving;
+    actionBtn.disabled = state.isResolving || isDownloading;
     $("primary-action-label").textContent = state.isResolving
       ? "Resolving Link…"
-      : state.resolutionResult?.type === "success"
-        ? `Download ${state.resolutionResult.media.mediaType === "VIDEO" ? "Video" : "Image"}`
-        : "Download";
+      : isDownloading
+        ? state.downloadState.totalBytes > 0
+          ? `Downloading ${state.downloadState.progress || 0}%…`
+          : "Downloading Video…"
+        : state.resolutionResult?.type === "success"
+          ? "Download Video"
+          : "Download";
 
     renderResultCard();
   }
@@ -581,6 +992,9 @@
 
     if (res.type === "success") {
       const m = res.media;
+      const ds = state.downloadState || { status: "idle" };
+      const isDownloading = ds.status === "downloading";
+
       const mediaBox = el("div", { className: "preview-media-box" });
       if (m.previewUrl) {
         mediaBox.appendChild(el("img", { src: m.previewUrl, alt: m.title, loading: "lazy" }));
@@ -588,24 +1002,94 @@
         mediaBox.appendChild(
           el("span", {
             className: "body-small",
-            text: m.mediaType === "VIDEO" ? "Video preview ready" : "Image preview ready",
+            text: "Public MP4 video ready",
           })
         );
       }
-      mediaBox.appendChild(el("span", { className: "preview-badge-tl", text: m.mediaType }));
+      mediaBox.appendChild(el("span", { className: "preview-badge-tl", text: "VIDEO" }));
       mediaBox.appendChild(el("span", { className: "preview-badge-tr", text: m.qualityLabel }));
+
+      const sizeLine = m.fileSizeBytes ? ` · ${formatBytes(m.fileSizeBytes)}` : "";
+      let statusBlock = null;
+
+      if (isDownloading) {
+        const hasTotal = ds.totalBytes > 0;
+        const pct = hasTotal ? Math.min(100, Math.max(0, ds.progress || 0)) : 0;
+        statusBlock = el("div", { className: "progress-wrap", role: "status" }, [
+          el("div", { className: "progress-meta" }, [
+            el("span", {
+              text: hasTotal
+                ? `${formatBytes(ds.downloadedBytes || 0)} / ${formatBytes(ds.totalBytes)}`
+                : formatBytes(ds.downloadedBytes || 0),
+            }),
+            el("span", { text: hasTotal ? `${pct}%` : "Streaming…" }),
+          ]),
+          el("div", { className: "progress-track" }, [
+            el("div", {
+              className: `progress-fill${hasTotal ? "" : " indeterminate"}`,
+              style: hasTotal ? `width:${pct}%;` : undefined,
+            }),
+          ]),
+        ]);
+      } else if (ds.status === "success") {
+        statusBlock = el("div", { className: "status-box success", role: "status" }, [
+          el("strong", { text: "Download Complete" }),
+          el("span", { text: ds.message }),
+        ]);
+      } else if (ds.status === "duplicate" || ds.status === "warning") {
+        statusBlock = el("div", { className: "status-box warning", role: "status" }, [
+          el("strong", {
+            text: ds.status === "duplicate" ? "Already Saved" : "Download Cancelled",
+          }),
+          el("span", { text: ds.message }),
+        ]);
+      } else if (ds.status === "error") {
+        statusBlock = el("div", { className: "status-box error", role: "alert" }, [
+          el("strong", { text: "Download Failed" }),
+          el("span", { text: ds.message }),
+          ds.openUrl && isSafeRenderUrl(ds.openUrl)
+            ? el("div", { className: "btn-row", style: "margin-top:4px;" }, [
+                el("a", {
+                  className: "btn btn-outlined flex-1",
+                  href: ds.openUrl,
+                  target: "_blank",
+                  rel: "noopener noreferrer",
+                  text: "Open Video URL",
+                }),
+                el("button", {
+                  type: "button",
+                  className: "btn btn-outlined",
+                  text: "Settings",
+                  onClick: () => navigate("settings"),
+                }),
+              ])
+            : null,
+        ]);
+      }
 
       const body = el("div", { className: "preview-body" }, [
         el("h3", { className: "card-title", text: m.title }),
-        el("div", { className: "mono", style: "color:var(--text-secondary);", text: m.fileName }),
+        el("div", {
+          className: "mono",
+          style: "color:var(--text-secondary);",
+          text: `${m.fileName}${sizeLine}`,
+        }),
         m.note ? el("div", { className: "preview-note", text: m.note }) : null,
+        statusBlock,
         el("div", { className: "btn-row" }, [
-          el("button", {
-            type: "button",
-            className: "btn btn-primary flex-1",
-            text: `Save ${m.mediaType === "VIDEO" ? "Video" : "Image"}`,
-            onClick: () => downloadMedia(m),
-          }),
+          isDownloading
+            ? el("button", {
+                type: "button",
+                className: "btn btn-outlined btn-danger flex-1",
+                text: "Cancel Download",
+                onClick: cancelActiveDownload,
+              })
+            : el("button", {
+                type: "button",
+                className: "btn btn-primary flex-1",
+                text: ds.status === "error" ? "Retry Video Download" : "Save Video MP4",
+                onClick: () => downloadMedia(m),
+              }),
           el("a", {
             className: "btn btn-outlined",
             href: m.canonicalUrl,
@@ -652,6 +1136,14 @@
                 className: "btn btn-outlined",
                 text: "Copy",
                 onClick: () => copyText(res.url),
+              })
+            : null,
+          res.needsProvider
+            ? el("button", {
+                type: "button",
+                className: "btn btn-outlined",
+                text: "Resolver Setup",
+                onClick: () => navigate("settings"),
               })
             : null,
           el("button", {
@@ -782,11 +1274,13 @@
   // -----------------------------
   async function handleResolve(downloadAfter) {
     const raw = state.urlInput.trim();
+    cancelActiveDownload();
+    state.downloadState = { status: "idle" };
     if (!raw) {
       state.resolutionResult = {
         type: "error",
         title: "URL Required",
-        message: "Paste a Pinterest link or share directly from the Pinterest app.",
+        message: "Paste a Pinterest video link or share directly from the Pinterest app.",
         url: "",
         canOpen: false,
       };
@@ -955,9 +1449,11 @@
     });
 
     $("url-input").addEventListener("input", (e) => {
+      cancelActiveDownload();
       state.urlInput = e.target.value;
       state.detectedFromShare = false;
       state.resolutionResult = null;
+      state.downloadState = { status: "idle" };
       renderHome();
     });
 
@@ -969,9 +1465,11 @@
     });
 
     const clearAll = () => {
+      cancelActiveDownload();
       state.urlInput = "";
       state.detectedFromShare = false;
       state.resolutionResult = null;
+      state.downloadState = { status: "idle" };
       renderHome();
     };
     $("clear-icon-btn").addEventListener("click", clearAll);
@@ -1015,6 +1513,25 @@
     document.querySelectorAll("[data-theme-choice]").forEach((btn) => {
       btn.addEventListener("click", () => applyTheme(btn.dataset.themeChoice));
     });
+
+    const saveResolverBtn = $("save-resolver-btn");
+    const clearResolverBtn = $("clear-resolver-btn");
+    const resolverInput = $("resolver-api-input");
+    if (saveResolverBtn && resolverInput) {
+      saveResolverBtn.addEventListener("click", () => saveResolverApiUrl(resolverInput.value));
+      resolverInput.addEventListener("keydown", (e) => {
+        if (e.key === "Enter") {
+          e.preventDefault();
+          saveResolverApiUrl(resolverInput.value);
+        }
+      });
+    }
+    if (clearResolverBtn && resolverInput) {
+      clearResolverBtn.addEventListener("click", () => {
+        resolverInput.value = "";
+        saveResolverApiUrl("");
+      });
+    }
 
     $("clear-history-btn").addEventListener("click", () => {
       openDialog(
@@ -1072,6 +1589,7 @@
   // -----------------------------
   applyTheme(state.themeMode);
   bindEvents();
+  renderSettingsResolver();
   updateOnlineBanner();
   initServiceWorker();
   initInstallPrompt();

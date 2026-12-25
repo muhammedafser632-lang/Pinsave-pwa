@@ -1,5 +1,5 @@
 /* PinSave Service Worker — Offline-ready static shell caching */
-const CACHE_NAME = "pinsave-static-v1";
+const CACHE_NAME = "pinsave-static-v2";
 const PRECACHE_URLS = [
   "./",
   "./index.html",
